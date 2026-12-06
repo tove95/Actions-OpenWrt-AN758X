@@ -1,0 +1,8 @@
+# 本仓库面向 Linux 本地编译，所有文本文件统一 LF 行尾
+# （脚本 / 配置 / rootfs 覆盖文件在 Linux 与 OpenWrt 设备上运行，CRLF 会导致解释器报错）
+* text=auto eol=lf
+
+*.sh     text eol=lf
+*.config text eol=lf
+*.md     text eol=lf
+files/** text eol=lf
