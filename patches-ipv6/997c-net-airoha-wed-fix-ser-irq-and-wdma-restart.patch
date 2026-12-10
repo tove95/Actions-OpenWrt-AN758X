@@ -1,0 +1,115 @@
+From: PonWrt Maintainers <noreply@ponwrt.local>
+Subject: [PATCH] net: airoha: wed: fix SER IRQ/DMA reset and preserve mt76 WED_TX ring base
+
+On AN7581, mt7915e shares a single WED-proxied interrupt line and receives
+MT_INT_MCU_CMD via wlan wpdma_mask -> MTK_WED_WPDMA_INT_MASK -> MTK_WED_INT_MASK.
+
+Fix five bugs in airoha_wed.c across L1 SER and L2 full reset:
+1. Move full wlan.wpdma_mask / MTK_WED_INT_MASK / MTK_WED_WPDMA_INT_MASK zeroing
+   from mtk_wed_stop() and mtk_wed_reset_dma() to mtk_wed_deinit() so SER
+   handshakes keep receiving MT_INT_MCU_CMD (matching mainline mtk_wed.c).
+2. Clear MTK_WED_CTRL_WDMA_INT_AGENT_EN and MTK_WED_CTRL_WPDMA_INT_AGENT_EN
+   in mtk_wed_reset_dma() so WED stops polling PCIe during L2 wfsys_reset().
+3. Restore MTK_WDMA_GLO_CFG_RX_INFO{1,2,3}_PRERES in mtk_wed_dma_enable().
+4. Gate MTK_WED_EXT_INT_MASK writes in mtk_wed_irq_set_mask() on
+   READ_ONCE(dev->running), and publish dev->running = true before enabling
+   external interrupts in mtk_wed_start().
+5. Do not overwrite MTK_WED_RING_TX(idx) in mtk_wed_tx_ring_setup(): that
+   register belongs to mt76's WLAN TX ring (tx_ring), while WED -> WPDMA uses
+   wpdma_tx and MTK_WED_WPDMA_RING_TX(idx) (matching mainline mtk_wed.c).
+   Overwriting MTK_WED_RING_TX(idx) during SER wedged WZW-5G MAIN TX DMA.
+
+---
+--- a/drivers/net/ethernet/airoha/airoha_wed.c
++++ b/drivers/net/ethernet/airoha/airoha_wed.c
+@@ -614,9 +614,6 @@
+ 			dev->running, wed_r32(dev, MTK_WED_INT_MASK),
+ 			wed_r32(dev, MTK_WED_INT_STATUS));
+ 
+-	wlan_w32(dev, dev->wlan.wpdma_mask, 0);
+-	wed_w32(dev, MTK_WED_INT_MASK, 0);
+-	wed_w32(dev, MTK_WED_WPDMA_INT_MASK, 0);
+ 	mtk_wed_dma_disable(dev);
+ 	mtk_wed_set_ext_int(dev, false, 0);
+ 
+@@ -624,7 +621,7 @@
+ 	wed_w32(dev, MTK_WED_WDMA_INT_TRIGGER, 0);
+ 	wdma_w32(dev, MTK_WDMA_INT_MASK, 0);
+ 	wdma_w32(dev, MTK_WDMA_INT_GRP2, 0);
+-	dev->running = false;
++	WRITE_ONCE(dev->running, false);
+ 
+ 	airoha_wed_info(dev, "stop: completed\n");
+ }
+@@ -636,6 +633,10 @@
+ 
+ 	mtk_wed_stop(dev);
+ 
++	wlan_w32(dev, dev->wlan.wpdma_mask, 0);
++	wed_w32(dev, MTK_WED_INT_MASK, 0);
++	wed_w32(dev, MTK_WED_WPDMA_INT_MASK, 0);
++
+ 	wed_clr(dev, MTK_WED_CTRL,
+ 		MTK_WED_CTRL_WDMA_INT_AGENT_EN |
+ 		MTK_WED_CTRL_WPDMA_INT_AGENT_EN |
+@@ -847,9 +848,10 @@
+ 			wed_r32(dev, MTK_WED_WPDMA_GLO_CFG),
+ 			wdma_r32(dev, MTK_WDMA_GLO_CFG));
+ 
+-	wlan_w32(dev, dev->wlan.wpdma_mask, 0);
+-	wed_w32(dev, MTK_WED_INT_MASK, 0);
+-	wed_w32(dev, MTK_WED_WPDMA_INT_MASK, 0);
++	WRITE_ONCE(dev->running, false);
++	wed_clr(dev, MTK_WED_CTRL,
++		MTK_WED_CTRL_WDMA_INT_AGENT_EN |
++		MTK_WED_CTRL_WPDMA_INT_AGENT_EN);
+ 
+ 	/* 1. Reset WED TX DMA */
+ 	wed_clr(dev, MTK_WED_GLO_CFG, MTK_WED_GLO_CFG_TX_DMA_EN);
+@@ -1074,7 +1076,11 @@
+ 		MTK_WED_WPDMA_GLO_CFG_RX_DRV_EN);
+ 	wed_set(dev, MTK_WED_WPDMA_CTRL, MTK_WED_WPDMA_CTRL_SDL1_FIXED);
+ 	wed_set(dev, MTK_WED_WDMA_GLO_CFG, MTK_WED_WDMA_GLO_CFG_RX_DRV_EN);
+-	wdma_set(dev, MTK_WDMA_GLO_CFG, MTK_WDMA_GLO_CFG_RX_DMA_EN);
++	wdma_set(dev, MTK_WDMA_GLO_CFG,
++		 MTK_WDMA_GLO_CFG_RX_DMA_EN |
++		 MTK_WDMA_GLO_CFG_RX_INFO1_PRERES |
++		 MTK_WDMA_GLO_CFG_RX_INFO2_PRERES |
++		 MTK_WDMA_GLO_CFG_RX_INFO3_PRERES);
+ 	wed_set(dev, MTK_WED_GLO_CFG,
+ 		MTK_WED_GLO_CFG_TX_DMA_EN |
+ 		MTK_WED_GLO_CFG_RX_DMA_EN);
+@@ -1112,8 +1118,8 @@
+ 		return;
+ 	}
+ 
++	WRITE_ONCE(dev->running, true);
+ 	mtk_wed_set_ext_int(dev, true, irq_mask);
+-	dev->running = true;
+ 	wed_w32(dev, MTK_WED_INT_MASK,
+ 		mtk_wed_core_irq_mask(dev, irq_mask));
+ 
+@@ -1250,13 +1256,6 @@
+ 
+ 	ring->reg_base = MTK_WED_RING_TX(idx);
+ 	ring->wpdma = regs;
+-
+-	wed_w32(dev, MTK_WED_RING_TX(idx) + MTK_WED_RING_OFS_BASE,
+-		ring->desc_phys);
+-	wed_w32(dev, MTK_WED_RING_TX(idx) + MTK_WED_RING_OFS_COUNT,
+-		MTK_WED_TX_RING_SIZE);
+-	wed_w32(dev, MTK_WED_RING_TX(idx) + MTK_WED_RING_OFS_CPU_IDX, 0);
+-	wed_w32(dev, MTK_WED_RING_TX(idx) + MTK_WED_RING_OFS_DMA_IDX, 0);
+ 
+ 	/* WED -> WPDMA */
+ 	wpdma_tx_w32(dev, idx, MTK_WED_RING_OFS_BASE, ring->desc_phys);
+@@ -1360,7 +1359,8 @@
+ 
+ 	wed_w32(dev, MTK_WED_INT_MASK, core_mask);
+ 	wed_w32(dev, MTK_WED_EXT_INT_MASK,
+-		mtk_wed_ext_irq_mask(dev, active_mask));
++		READ_ONCE(dev->running) ?
++			mtk_wed_ext_irq_mask(dev, active_mask) : 0);
+ 
+ 	airoha_wed_info(dev, "irq_set_mask: new_mask=%08x ext_mask=%08x\n",
+ 			wed_r32(dev, MTK_WED_INT_MASK),

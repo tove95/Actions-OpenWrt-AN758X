@@ -1,0 +1,127 @@
+From: PonWrt Maintainers <dev@ponwrt.local>
+Subject: [PATCH] net: airoha: fix IPv6 SMAC selection and dynamic UPDMEM sync
+
+AN7581/EN7581 IPv6 FOE entries lack a 48-bit source MAC slot and rely on
+AIROHA_FOE_MAC_SMAC_ID (mapped by airoha_ppe_init_upd_mem) to rewrite the
+egress source MAC, with selector 0xf meaning "keep original source MAC".
+
+Fix four IPv6 source MAC issues in airoha_ppe_foe_entry_prepare():
+1. Wireless WED / NPU offload egress (!airoha_ppe_get_wdma_info, GDM3/CDM4)
+   never assigned smac_id, leaving 0xf even on L3-routed WAN -> Wi-Fi
+   IPv6 downlink flows. Downstream IPv6 packets sent to Wi-Fi STAs retained
+   the ingress WAN/BRAS source MAC instead of the router's LAN MAC.
+2. Multi-GDM LAN boards (e.g., ZN504XG-D / HG5585F with 2.5G LAN1 on GDM4
+   sharing br-lan's MAC from GDM1) must resolve smac_id via
+   airoha_ppe_get_lan_smac_id(eth, data->eth.h_source, ...) instead of blindly
+   using port->id, otherwise PPE rewrites egress IPv6 SMAC with an
+   unprogrammed or mismatched GDM slot.
+3. Custom MAC addresses configured on WAN VLAN/PPPoE sub-interfaces (e.g.
+   pon0.41) or br-lan never refreshed PPE UPDMEM after ndo_open, causing
+   IPv6 hardware-offloaded frames to emit stale factory SMACs while IPv4
+   (which stores full 48-bit SMAC inline) kept working. Sync UPDMEM with
+   data->eth.h_source when programming routed IPv6 FOE entries.
+
+Adapted for the Enceka/ponwrt wifi/offload-fixes baseline: no
+airoha_ppe_foe_entry_prepare() signature change (the upstream 998-10/11/12
+direct intra-BSS offload series call this function with the original
+7-argument prototype), and the bridged-5-tuple smac_id exemption carried by
+rule->is_bridge upstream is dropped accordingly.
+
+---
+--- a/drivers/net/ethernet/airoha/airoha_ppe.c
++++ b/drivers/net/ethernet/airoha/airoha_ppe.c
+@@ -459,14 +459,57 @@
+ 	rcu_read_unlock();
+ 
+ 	return slave_dev;
+ }
+ 
++static u8 airoha_ppe_get_lan_smac_id(struct airoha_eth *eth,
++				     const u8 *h_source, bool sync_updmem)
++{
++	struct airoha_gdm_dev *fallback_dev = NULL;
++	u8 fallback_id = 0xf;
++	int i, j;
++
++	for (i = 0; i < ARRAY_SIZE(eth->ports); i++) {
++		struct airoha_gdm_port *port = eth->ports[i];
++
++		if (!port)
++			continue;
++
++		for (j = 0; j < ARRAY_SIZE(port->devs); j++) {
++			struct airoha_gdm_dev *dev = port->devs[j];
++			struct net_device *gdm_netdev;
++
++			if (!dev || !airoha_is_lan_gdm_dev(dev))
++				continue;
++
++			gdm_netdev = netdev_from_priv(dev);
++			if (!gdm_netdev || gdm_netdev->reg_state != NETREG_REGISTERED)
++				continue;
++
++			if (h_source && ether_addr_equal(gdm_netdev->dev_addr, h_source)) {
++				if (sync_updmem && is_valid_ether_addr(h_source))
++					airoha_ppe_init_upd_mem(dev, h_source);
++				return port->id;
++			}
++
++			if (fallback_id == 0xf) {
++				fallback_id = port->id;
++				fallback_dev = dev;
++			}
++		}
++	}
++
++	if (fallback_dev && sync_updmem && is_valid_ether_addr(h_source))
++		airoha_ppe_init_upd_mem(fallback_dev, h_source);
++
++	return fallback_id;
++}
++
+ static int airoha_ppe_foe_entry_prepare(struct airoha_eth *eth,
+ 					struct airoha_foe_entry *hwe,
+ 					struct net_device *netdev, int type,
+ 					struct airoha_flow_data *data,
+ 					int l4proto, u8 dsfield,
+ 					struct airoha_gdm_dev **egress_dev)
+ {
+ 	u32 qdata = FIELD_PREP(AIROHA_FOE_SHAPER_ID, 0x7f), ports_pad, val;
+ 	struct net_device *slave_dev;
+@@ -540,6 +583,10 @@
+ 					FIELD_PREP(AIROHA_FOE_MAC_WDMA_WCID,
+ 						   info.wcid);
+ 			}
++			if (type != PPE_PKT_TYPE_BRIDGE)
++				smac_id = airoha_ppe_get_lan_smac_id(
++					eth, data->eth.h_source,
++					type >= PPE_PKT_TYPE_IPV6_ROUTE_3T);
+ 		} else {
+ 			struct airoha_gdm_dev *dev = netdev_priv(netdev);
+ 			struct airoha_gdm_port *port;
+@@ -602,7 +649,24 @@
+ 				/* PON NBOQ and QDMA CHAN both carry T-CONT or LLID. */
+ 				val |= FIELD_PREP(AIROHA_FOE_IB2_NBQ, channel);
+ 
+-			smac_id = port->id;
++			if (type != PPE_PKT_TYPE_BRIDGE) {
++				bool sync_updmem =
++					type >= PPE_PKT_TYPE_IPV6_ROUTE_3T;
++
++				if (dsa_port >= 0 || airoha_is_lan_gdm_dev(dev)) {
++					smac_id = airoha_ppe_get_lan_smac_id(
++						eth, data->eth.h_source,
++						sync_updmem);
++					if (smac_id == 0xf)
++						smac_id = port->id;
++				} else {
++					smac_id = port->id;
++					if (sync_updmem &&
++					    is_valid_ether_addr(data->eth.h_source))
++						airoha_ppe_init_upd_mem(
++							dev, data->eth.h_source);
++				}
++			}
+ 		}
+ 	}
+ 	if (slave_dev)
