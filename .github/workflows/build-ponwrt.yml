@@ -214,10 +214,6 @@ jobs:
             rsync scons squashfs-tools subversion swig tar texinfo uglifyjs \
             unzip upx-ucl wget xmlto xxd xz-utils zip zlib1g-dev zstd
 
-          # 兼容 Ubuntu 22.04（24.04 已移除 python3-distutils，由上面的 python3-setuptools 替代）
-          if apt-cache show python3-distutils >/dev/null 2>&1; then
-            sudo -E apt-get -yqq install --no-install-recommends python3-distutils
-          fi
 
           # --- 清理缓存并设置时区 ---
           sudo -E apt-get -yqq autoremove --purge
