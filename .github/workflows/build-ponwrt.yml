@@ -184,6 +184,7 @@ jobs:
       - name: Free disk space & init build environment
         env:
           DEBIAN_FRONTEND: noninteractive
+          NEEDRESTART_SUSPEND: "1"
         run: |
           # --- 删除预装大件 ---
           sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc \
@@ -250,23 +251,6 @@ jobs:
 
           cd openwrt && echo "commit: $(git rev-parse --short HEAD)"
 
-      # =========================================================
-      # 3. dl 下载缓存
-      # =========================================================
-      - name: Cache dl directory
-        if: env.USE_DL_CACHE == 'true'
-        uses: actions/cache@v5
-        continue-on-error: true
-        with:
-          path: /workdir/openwrt/dl
-          # 按分支 + 周号：同一周内复用同一条目。
-          # 原先用 github.run_number → 每次运行都 save 一份新副本，
-          # 10GB 配额会被迅速刷满并淘汰掉有用的旧缓存。
-          key: ponwrt-dl-${{ env.SOURCE }}-${{ github.event.inputs.branch || 'master' }}-${{ steps.resolve.outputs.week }}
-          restore-keys: |
-            ponwrt-dl-${{ env.SOURCE }}-${{ github.event.inputs.branch || 'master' }}-
-          # 关键：即使后面编译失败也要保住已下载的源码包
-          save-always: true
 
       # =========================================================
       # 4. 更新并安装 Feeds
@@ -465,46 +449,6 @@ jobs:
           echo "========================================"
 
       # =========================================================
-      # 9.5 下载工具链源码 —— 必须在编工具链之前
-      #     报错 "Can't open dl/musl-1.2.6.tar.gz" 就是这一步缺失导致的：
-      #     make toolchain/install 不会自动补下载，只会去解压 dl 里已有的包
-      # =========================================================
-      - name: Download toolchain sources
-        run: |
-          cd "$BUILD_ROOT/openwrt"
-
-          for i in 1 2 3; do
-            echo "===== 第 $i 次尝试: tools/toolchain download ====="
-            if make tools/download toolchain/download -j8; then
-              echo "✅ 下载完成"
-              break
-            fi
-            echo "::warning::第 $i 次下载失败，5 秒后重试"
-            sleep 5
-          done
-
-          # 清理下载失败残留的小文件，否则解压时报 "does not look like a tar archive"
-          echo "--- 清理损坏的下载包 ---"
-          find dl -size -1024c -type f -exec ls -l {} \; 2>/dev/null
-          find dl -size -1024c -type f -exec rm -f {} \; 2>/dev/null
-
-          echo "dl 目录共 $(ls -1 dl 2>/dev/null | wc -l) 个文件"
-          ls -lh dl 2>/dev/null | head -20
-
-          # 工具链三大件强校验，缺了直接失败，别等到解压时才报
-          MISS=""
-          for pat in "musl-*.tar.gz" "gcc-*" "binutils-*"; do
-            if ! ls dl/$pat >/dev/null 2>&1; then
-              MISS="$MISS $pat"
-            fi
-          done
-          if [ -n "$MISS" ]; then
-            echo "::error::工具链源码缺失:$MISS 请检查网络或 dl 缓存"
-            exit 1
-          fi
-          echo "✅ 工具链源码校验通过"
-
-      # =========================================================
       # 10. 恢复工具链 —— 第一优先 actions/cache
       # =========================================================
       - name: Restore toolchain from actions/cache
@@ -528,7 +472,6 @@ jobs:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           cd "$BUILD_ROOT/openwrt"
-
           CACHE_KEY="${{ steps.cache-key.outputs.CACHE_KEY }}"
           ASSET_NAME="${CACHE_KEY}.tzst"
 
@@ -538,14 +481,11 @@ jobs:
             exit 0
           fi
 
-          # tzst 需要 unzstd；runner 未预装时先装，避免「假命中」后解压失败
-          which unzstd >/dev/null 2>&1 || sudo -E apt-get -yqq install zstd >/dev/null 2>&1 || true
-
           if gh release view toolchain-cache --repo "$GITHUB_REPOSITORY" \
                --json assets -q '.assets[].name' 2>/dev/null | grep -qx "$ASSET_NAME"; then
             echo "从 Release 下载工具链: $ASSET_NAME"
             gh release download toolchain-cache --repo "$GITHUB_REPOSITORY" -p "$ASSET_NAME" -D .
-            tar -I unzstd -xf "$ASSET_NAME" || tar -xf "$ASSET_NAME"
+            tar --zstd -xf "$ASSET_NAME" || tar -xf "$ASSET_NAME"
             rm -f "$ASSET_NAME"
             echo "restored=true" >> "$GITHUB_OUTPUT"
           else
@@ -554,7 +494,22 @@ jobs:
           fi
 
       # =========================================================
-      # 12. 处理工具链
+      # 11.5 dl 下载缓存（放在 defconfig 后、download 前，避免 toolchain-only 污染）
+      # =========================================================
+      - name: Cache dl directory
+        if: env.USE_DL_CACHE == 'true'
+        uses: actions/cache@v5
+        continue-on-error: true
+        with:
+          path: /workdir/openwrt/dl
+          key: ponwrt-dl-${{ env.SOURCE }}-${{ env.REPO_BRANCH }}-${{ env.BUILD_SCOPE }}-${{ steps.resolve.outputs.week }}-${{ hashFiles('configs/*.config', 'diy-part1.sh') }}
+          restore-keys: |
+            ponwrt-dl-${{ env.SOURCE }}-${{ env.REPO_BRANCH }}-firmware-${{ steps.resolve.outputs.week }}-
+            ponwrt-dl-${{ env.SOURCE }}-${{ env.REPO_BRANCH }}-
+          save-always: true
+
+      # =========================================================
+      # 12. 处理工具链（仅未命中缓存时才下载工具链源码并编译）
       # =========================================================
       - name: Handle toolchain
         id: toolchain
@@ -567,16 +522,32 @@ jobs:
 
           if [ "$CACHE_HIT" = "true" ]; then
             echo "actions/cache 命中，跳过工具链编译"
-            echo "need_build=false"       >> "$GITHUB_OUTPUT"
-            echo "need_save_cache=false"  >> "$GITHUB_OUTPUT"
+            echo "need_build=false"        >> "$GITHUB_OUTPUT"
+            echo "need_save_cache=false"   >> "$GITHUB_OUTPUT"
             echo "need_save_release=false" >> "$GITHUB_OUTPUT"
           elif [ "$RELEASE_HIT" = "true" ]; then
             echo "Release 缓存命中，回写 actions/cache"
-            echo "need_build=false"       >> "$GITHUB_OUTPUT"
-            echo "need_save_cache=true"   >> "$GITHUB_OUTPUT"
+            echo "need_build=false"        >> "$GITHUB_OUTPUT"
+            echo "need_save_cache=true"    >> "$GITHUB_OUTPUT"
             echo "need_save_release=false" >> "$GITHUB_OUTPUT"
           else
-            echo "无可用缓存，开始编译工具链..."
+            echo "无可用缓存，下载工具链源码..."
+            for i in 1 2 3; do
+              echo "===== 第 $i 次尝试: tools/toolchain download ====="
+              if make tools/download toolchain/download -j8; then break; fi
+              echo "::warning::第 $i 次下载失败，5 秒后重试"
+              sleep 5
+            done
+
+            find dl -size -1024c -type f -delete 2>/dev/null || true
+            for pat in "musl-*.tar.gz" "gcc-*" "binutils-*"; do
+              if ! ls dl/$pat >/dev/null 2>&1; then
+                echo "::error::工具链源码缺失: $pat"
+                exit 1
+              fi
+            done
+
+            echo "开始编译工具链..."
             make tools/install -j"$(nproc)" || make tools/install -j1 V=s || { echo "tools 编译失败"; exit 1; }
             make toolchain/install -j"$(nproc)" || make toolchain/install -j1 V=s || { echo "toolchain 编译失败"; exit 1; }
             echo "need_build=true"        >> "$GITHUB_OUTPUT"
@@ -584,10 +555,9 @@ jobs:
             echo "need_save_release=true" >> "$GITHUB_OUTPUT"
           fi
 
-          # 后续 make 跳过工具链重编：touch 对应 stamp 而非 sed 改写 Makefile，
-          # 避免上游调整缩进/换行后失效、并避免污染工作区。
-          touch toolchain/stamp-compile tools/stamp-compile 2>/dev/null || true
-
+          # 刷新真实 stamp 时间戳，防止 tmp/.build 比缓存里的 stamp 新导致重编
+          find staging_dir/host*/stamp staging_dir/tool*/stamp -type f -exec touch {} + 2>/dev/null || true
+          
       # =========================================================
       # 12.5 ccache 补装（仅 USE_CCACHE=true 时执行）
       #
@@ -877,11 +847,11 @@ jobs:
           keep_minimum_runs: 10
 
       - name: Remove old releases
-        uses: dev-drprasad/delete-older-releases@v0.3.4
-        if: env.UPLOAD_RELEASE == 'true' && !cancelled()
-        with:
-          keep_latest: 10
-          delete_tags: true
-          delete_tag_pattern: '^${{ env.DEVICE_NAME }}-'
+        if: env.UPLOAD_RELEASE == 'true' && steps.compile.outputs.status == 'success'
         env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          gh release list --repo "$GITHUB_REPOSITORY" --limit 200 --json tagName,createdAt \
+            -q "[.[] | select(.tagName | startswith(\"${DEVICE_NAME}-\"))] | sort_by(.createdAt) | reverse | .[10:] | .[].tagName" \
+            | xargs -r -n1 gh release delete --repo "$GITHUB_REPOSITORY" --cleanup-tag --yes
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
