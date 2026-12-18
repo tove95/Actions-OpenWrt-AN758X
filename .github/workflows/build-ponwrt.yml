@@ -213,7 +213,7 @@ jobs:
             p7zip p7zip-full patch pkgconf python3 python3-docutils python3-pip \
             python3-ply python3-pyelftools python3-setuptools qemu-utils re2c \
             rsync scons squashfs-tools subversion swig tar texinfo uglifyjs \
-            unzip upx-ucl wget xmlto xxd xz-utils zip zlib1g-dev zstd
+            unzip upx-ucl wget xmlto xxd xz-utils zip zlib1g-dev zstd gcc-riscv64-unknown-elf
 
 
           # --- 清理缓存并设置时区 ---
