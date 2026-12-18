@@ -11,15 +11,6 @@
 # ================================================================
 
 set -euo pipefail
-# ---------------------------------------------------------
-# 0. IPv6 硬件卸载补丁：复制到 airoha 内核补丁目录，
-#    OpenWrt 构建系统会在编译内核时按文件名顺序自动 quilt 应用
-# ---------------------------------------------------------
-if [ -d "$GITHUB_WORKSPACE/patches-ipv6" ] && [ -d "target/linux/airoha/patches-6.18" ]; then
-  cp "$GITHUB_WORKSPACE"/patches-ipv6/*.patch target/linux/airoha/patches-6.18/
-  echo "✅ 已注入 IPv6 硬件卸载补丁: $(ls "$GITHUB_WORKSPACE"/patches-ipv6/*.patch | wc -l) 个"
-fi
-
 echo "=========================================="
 echo "默认值定制：时区 + 5G WiFi (diy-part2.sh)"
 echo "=========================================="
@@ -102,8 +93,8 @@ done
 
 if [ -n "$DETECT_SCRIPT" ]; then
   # 5G（11a / band 5g）的默认信道改成 auto
-  sed -i "s/option channel '36'/option channel 'auto'/g" "$DETECT_SCRIPT"
-  sed -i "s/option channel='36'/option channel='auto'/g" "$DETECT_SCRIPT"
+  sed -i "s/option channel '36'/option channel '44'/g" "$DETECT_SCRIPT"
+  sed -i "s/option channel='36'/option channel='44'/g" "$DETECT_SCRIPT"
   echo "✅ detect 脚本默认信道 -> auto ($DETECT_SCRIPT)"
 else
   echo "::warning::未找到无线 detect 脚本，跳过编译期默认值修改（由 uci-defaults 兜底）"
