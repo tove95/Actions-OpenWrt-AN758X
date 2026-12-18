@@ -854,4 +854,3 @@ jobs:
           gh release list --repo "$GITHUB_REPOSITORY" --limit 200 --json tagName,createdAt \
             -q "[.[] | select(.tagName | startswith(\"${DEVICE_NAME}-\"))] | sort_by(.createdAt) | reverse | .[10:] | .[].tagName" \
             | xargs -r -n1 gh release delete --repo "$GITHUB_REPOSITORY" --cleanup-tag --yes
-          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
