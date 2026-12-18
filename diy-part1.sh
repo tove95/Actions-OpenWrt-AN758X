@@ -102,7 +102,7 @@ fi
 #   - 无 rchen14b 那种「根目录 + 同名子目录」重复结构，feed 索引不会中断
 #   - 修了 luci.mk 的 include 路径、加了独立 CPU 温度与 PLL 备用频率
 if [ "$ADD_AIROHA_NPU" = "true" ]; then
-  if ! clone https://github.com/luanmuc/luci-app-airoha-npu "$PKG_DIR/luci-app-airoha-npu" main; then
+  if ! clone https://github.com/Enceka/luci-app-airoha-npu "$PKG_DIR/luci-app-airoha-npu" exp/npu-sqm; then
     echo "::error::luci-app-airoha-npu 拉取失败，后续 defconfig 会静默剔除该包"
     exit 1
   fi
