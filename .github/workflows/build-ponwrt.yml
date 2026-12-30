@@ -1671,9 +1671,12 @@ jobs:
             exit 0
           fi
 
-          # 动态 tag = 机型 + 分支 + 时间戳；每次编译创建独立 Release，保留所有历史版本
-          TAG_SUFFIX="${FW_TS:-$(date '+%Y%m%d_%H%M%S')}"
+          # 动态 tag = 机型 + 分支 + 纯时间戳（避免括号和末尾横线）
+          TAG_SUFFIX=$(date '+%Y%m%d-%H%M%S')
           RELEASE_TAG=$(echo "${DEVICE_NAME}-${REPO_BRANCH}-${TAG_SUFFIX}" | sed 's/[^a-zA-Z0-9._-]/-/g')
+          echo "生成的 Release Tag: ${RELEASE_TAG}"
+          echo "release_tag=${RELEASE_TAG}" >> "$GITHUB_OUTPUT"
+
 
 
           touch release.txt
