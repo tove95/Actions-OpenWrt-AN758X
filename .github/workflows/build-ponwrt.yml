@@ -67,7 +67,7 @@ on:
       profile:
         description: '机型 profile (all=全机型编译)'
         required: true
-        default: 'fiberhome_an4475-g2'
+        default: 'fiberhome_hg5585f-cu'
         type: choice
         options:
           - fiberhome_hg5585f-cu
@@ -1671,9 +1671,10 @@ jobs:
             exit 0
           fi
 
-          # 固定 tag = 机型 + 分支；重编时更新同一个 Release，不新建版本
-          RELEASE_TAG=$(echo "${DEVICE_NAME}-${REPO_BRANCH}" | sed 's/[^a-zA-Z0-9._-]/-/g')
-          echo "release_tag=${RELEASE_TAG}" >> "$GITHUB_OUTPUT"
+          # 动态 tag = 机型 + 分支 + 时间戳；每次编译创建独立 Release，保留所有历史版本
+          TAG_SUFFIX="${FW_TS:-$(date '+%Y%m%d_%H%M%S')}"
+          RELEASE_TAG=$(echo "${DEVICE_NAME}-${REPO_BRANCH}-${TAG_SUFFIX}" | sed 's/[^a-zA-Z0-9._-]/-/g')
+
 
           touch release.txt
           # 说明里的时间由文件名反推，两处永远同一秒
@@ -1705,8 +1706,9 @@ jobs:
             echo ""
             echo "---"
             if [ -n "${FW_TS:-}" ]; then
-              echo "> 本 Release 为滚动发布页；追加了文件名时间戳，历史产物**不删除**，按时间戳区分新旧。"
-              echo "> 固件文件名尾部的 \`${FW_TS}\` 是本次编译时间，取时间戳最大的那份刷机即可。"
+              echo "> 本 Release 为独立归档版本，完整保留当次编译的所有固件产物。"
+              echo "> 固件文件名尾部的 \`${FW_TS}\` 是本次编译时间。"
+
             else
               echo "> 本 Release 为滚动发布页，仅保留最新一次编译产物。"
             fi
