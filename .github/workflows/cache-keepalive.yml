@@ -2,8 +2,9 @@ name: Keep Build Caches Alive
 
 # =========================================================
 # actions/cache 的条目 7 天没人访问就回收。
-#   缓存是目录形态、key = 前缀 + 提交号，所以按前缀把最新一代真恢复一次
-#   就算访问过（顺带验证了它在不在、能不能解开）。
+#   构建缓存 key = 前缀 + 工具链指纹，ccache 滚动缓存 key = 前缀 + <run_id>-<attempt>，
+#   所以按「同族前缀」把每族最新一份真恢复一次，就算访问过
+#   （顺带验证了它在不在、能不能解开）。
 # ⚠ 不做 lookup-only：实测既不能可靠命中，也不一定刷新 lastAccessedAt。
 # ⚠ 也不用前缀回退去猜：先列出实际存在的 key，再逐个按精确 key 恢复 ——
 #   能命中就一定看得见，命中不了也看得见。
@@ -55,17 +56,19 @@ jobs:
             | sort -r
 
           # 「同族」判定与 scripts/cache-roll.jq 一致：
-          #   先剥 -early（工具链刚编完时存的早期版），再剥末尾 40 位提交号，
-          #   最后剥 dl 的 6 位周号。每族只取一条去恢复 —— 把每条历史 dl
-          #   （2~5 GB）都下下来纯属浪费，它们互为超集。
-          #   同族里优先取「不带 -early 的正式 key」：它才是完整版
-          #   （含 golang / rust hostpkg），-early 只有 tools/toolchain。
+          #   构建缓存剥 -early（工具链刚编完时存的早期版）→ 剥末尾 40 位工具链指纹 → 剥 6 位周号；
+          #   ccache 滚动缓存（ponwrt-ccache-*）剥尾部 -<run_id>-<attempt>。
+          #   每族只取一条去恢复 —— 把每条历史 dl（2~5 GB）或每份 ccache 快照
+          #   都下下来纯属浪费，它们互为超集。同族里优先取「不带 -early 的正式 key」：
+          #   它才是完整版（含 golang / rust hostpkg），-early 只有 tools/toolchain。
           KEYS=$(jq -r '
             [ .[] | select(.key | startswith("ponwrt-")) ]
             | group_by(.key
-                | sub("-early$"; "")
-                | sub("-[0-9a-f]{40}$"; "")
-                | sub("-[0-9]{6}$"; ""))
+                | if startswith("ponwrt-ccache-") then
+                    sub("-[0-9]+-[0-9]+$"; "")
+                  else
+                    (sub("-early$"; "") | sub("-[0-9a-f]{40}$"; "") | sub("-[0-9]{6}$"; ""))
+                  end)
             | map(
                 (sort_by(.createdAt) | reverse) as $g
                 | (($g | map(select(.key | endswith("-early") | not)) | first)

@@ -1,26 +1,30 @@
 #!/usr/bin/env bash
 # =============================================================
-# pwrt-cache.sh —— 整体构建缓存助手（移植自 VIKINGYFY/OpenWRT-CI）
+# pwrt-cache.sh —— PonWrt 构建缓存助手（缓存口径参考 Actions-ZWRT-ZX2791XX）
 #
-#   1) 缓存对象是目录本身，不自己打 tar：
+#   1) 构建缓存对象是目录本身，不自己打 tar：
 #        staging_dir/host*   host + hostpkg（go / python 在这）
 #        staging_dir/tool*   交叉编译器
-#        .ccache             编译对象缓存
-#   2) key = 前缀 + 上游提交号，restore-keys = 前缀-
-#      前缀只由「源站 + 分支 + SoC + HOST_MODE」决定，提交号变了只是换一代，
-#      恢复靠前缀回退拿到最近一代 —— 这是「缓存永远命中」的来源。
-#   3) 恢复后必须刷新非 target 的 stamp 并写 tmp/.build：tar 还原的是旧
+#      ⚠ .ccache 不进构建缓存，由独立的「ccache 滚动缓存」维护（见第 2 条）。
+#   2) 构建缓存 key = 前缀 + 工具链指纹（tools/ toolchain/ include/ scripts/
+#      rules.mk Makefile feeds.conf.default 的 git 树哈希），与上游 HEAD 解耦：
+#      上游只改 target/、package/ 时 key 不变，工具链缓存照常精确命中；
+#      前缀用于 restore-keys 回退。
+#   3) ccache 单独一条滚动缓存：key = ponwrt-ccache-<前缀余部>-<run_id>-<attempt>，
+#      每轮编译成功存新一份（actions/cache 的 key 不可覆盖），恢复时按前缀取
+#      最新一份；旧代由 rollover 只留最新，防止逐轮累计吃光配额。
+#   4) 恢复后必须刷新非 target 的 stamp 并写 tmp/.build：tar 还原的是旧
 #      mtime，不刷新 make 会认为源码更新 → 全量重编 → 缓存白命中。
-#      ⚠ 但 tools / toolchain 的 compile 戳要按 CACHE_EXACT 区别对待，见 cmd_prepare。
-#   4) 编译成功且非精确命中才存新一代，旧代交给 rollover 删掉，
-#      保证 10GB 配额里每个前缀只有一份。
+#      ⚠ tools / toolchain 的 compile 戳按 CACHE_EXACT 区别对待，见 cmd_prepare。
 #
 #   子命令：
-#     key <dir>            算 PREFIX / KEY（写 GITHUB_OUTPUT / GITHUB_ENV）
+#     key <dir>            算 PREFIX / KEY / 工具链指纹 / ccache key
+#                          （写 GITHUB_OUTPUT / GITHUB_ENV）
 #     prefix               只算前缀（不需要 git 仓库）
 #     prepare <dir>        恢复后刷新 stamp、写 tmp/.build
-#     rollover             删掉同前缀的旧代（读环境里的 PREFIX / KEY）
-#     pack <ow> <outfile>  打包三个缓存目录（Release 备份通道）
+#     freeze <dir>         source 模式冻结 build_dir 的 host 戳
+#     rollover             删掉同前缀的旧代 + 只留最新一份 ccache 滚动缓存
+#     pack <ow> <outfile>  打包缓存目录（Release 备份通道，不含 .ccache）
 #     unpack <ow> <infile> 解开 Release 备份
 #     status <dir>         打印体积与版本，写 $REPORT_DIR/pwrt-cache.txt
 #
@@ -81,33 +85,74 @@ cmd_prefix() {
 }
 
 # ---------------------------------------------------------------
-# key —— 前缀 + 上游提交号
+# 工具链指纹 —— 只取决定 tools / toolchain 产物的目录与文件，
+#   对这些路径在 HEAD 里的树/对象哈希再取 sha1。
+# ⚠ 与上游提交号脱钩：上游天天改 target/、package/ 也不会换 key；
+#   只有改 tools/ toolchain/ include/ scripts/ rules.mk Makefile
+#   feeds.conf.default 才会换（旧代由 rollover 清理）。
+# ⚠ 一个都取不到（非 git 仓库 / 无 HEAD）时返回 unknown，让上层回退。
+# ---------------------------------------------------------------
+toolchain_fingerprint() {
+  local p tree h="" found=0
+  for p in tools toolchain include scripts rules.mk Makefile feeds.conf.default; do
+    if tree=$(git rev-parse "HEAD:$p" 2>/dev/null); then
+      found=$((found + 1))
+    else
+      tree="missing"
+    fi
+    h="${h}${p}:${tree}"$'\n'
+  done
+  [ "$found" -gt 0 ] || { echo unknown; return 0; }
+  if command -v sha1sum >/dev/null 2>&1; then
+    printf '%s' "$h" | sha1sum | awk '{print $1}'
+  else
+    printf '%s' "$h" | openssl dgst -sha1 -r | awk '{print $1}'
+  fi
+}
+
+# ---------------------------------------------------------------
+# key —— 前缀 + 工具链指纹；另给出 ccache 滚动缓存的 prefix / key
 # ⚠ 刻意不把 .config / configs/*.config / diy-part*.sh 算进 key：那些只影响
 #   target 侧编哪些包，不影响 host 工具链与 hostpkg；算进去就退化成「指纹一变
-#   就全量重编」。target 侧每次都要重编，要复用请用 ccache。
-# ⚠ 也不把机型算进前缀：前缀是 subtarget 级的，同 SoC 下所有机型共用一份。
+#   就全量重编」。target 侧每次都要重编，靠 ccache 滚动缓存复用对象。
+# ⚠ 也不把机型算进前缀：前缀是 SoC 级的，同 SoC 下所有机型共用一份。
 # ---------------------------------------------------------------
 cmd_key() {
   cd "$OW" || { echo "::error::无法进入 $OW"; exit 1; }
 
-  local commit prefix key
+  local commit tc_hash prefix key cc_prefix cc_key
   commit=$(git rev-parse HEAD 2>/dev/null) || commit=unknown
+  tc_hash=$(toolchain_fingerprint 2>/dev/null) || tc_hash=""
+  [ -n "$tc_hash" ] || { echo "::warning::工具链指纹计算失败，退回 unknown"; tc_hash=unknown; }
   prefix=$(cache_prefix)
-  key="${prefix}-${commit}"
+  key="${prefix}-${tc_hash}"
+  # ccache 滚动缓存：前缀由构建缓存前缀派生（rollover 里也按同一规则反推）；
+  # key 每轮唯一才能把新累计的对象存回去（actions/cache 同一 key 只能存一次）
+  cc_prefix="ponwrt-ccache-${prefix#ponwrt-}"
+  cc_key="${cc_prefix}-${GITHUB_RUN_ID:-0}-${GITHUB_RUN_ATTEMPT:-1}"
 
   out "commit=$commit"
+  out "toolchain_hash=$tc_hash"
   out "prefix=$prefix"
   out "key=$key"
+  out "ccache_prefix=$cc_prefix"
+  out "ccache_key=$cc_key"
   env_out "CACHE_PREFIX=$prefix"
   env_out "CACHE_KEY=$key"
+  # ⚠ 别用 CCACHE_* 命名（ccache 自己读 CCACHE_PREFIX 当编译器前缀程序，撞名会让
+  #   所有编译报 "No such file or directory"）
+  env_out "PWRT_CCACHE_PREFIX=$cc_prefix"
+  env_out "PWRT_CCACHE_KEY=$cc_key"
 
   echo "========================================"
-  echo "源站    : ${SOURCE:-?}"
-  echo "分支    : ${REPO_BRANCH:-?}"
-  echo "SoC     : ${SOC:-?}"
-  echo "提交    : $commit"
-  echo "前缀    : $prefix"
-  echo "本次 key: $key"
+  echo "源站      : ${SOURCE:-?}"
+  echo "分支      : ${REPO_BRANCH:-?}"
+  echo "SoC       : ${SOC:-?}"
+  echo "提交      : $commit"
+  echo "工具链指纹: $tc_hash（tools/ toolchain/ include/ scripts/ rules.mk Makefile feeds.conf.default）"
+  echo "前缀      : $prefix"
+  echo "本次 key  : $key"
+  echo "ccache key: $cc_key"
   echo "========================================"
 }
 
@@ -230,9 +275,9 @@ cmd_prepare() {
   #   命中 → 立刻判定「源码变了」→ 每轮都重跑 tools/compile 与 toolchain/compile
   #   （实测 +12'51" 与 +13'16"）。
   #
-  # 只有「actions/cache 精确命中」才等于「这份缓存就是当前提交编出来的」，
+  # 只有「精确命中当前工具链指纹」才等于「这份缓存就是当前源码树编出来的」，
   # 那时 tools/toolchain 一定完整，保留戳让 world 跳过即可；前缀回退和
-  # Release 恢复都可能是别的提交、源码已变，删掉戳迫使 make 重编。
+  # Release 恢复都可能是旧指纹，源码已变，删掉戳迫使 make 重编。
   if [ "${CACHE_EXACT:-false}" = "true" ]; then
     echo "精确命中：保留 tools / toolchain 的 compile 戳，world 会跳过这两步"
   else
@@ -339,9 +384,9 @@ host_self_check() {
 }
 
 # ---------------------------------------------------------------
-# rollover —— 删掉同前缀的旧代
+# rollover —— 删掉同前缀的旧代 + ccache 滚动缓存只留最新一份
 #
-#   key 里的提交号一变就产生新条目，旧条目再也没人用，却一直占着
+#   key 里的工具链指纹一变就产生新条目，旧条目再也没人用，却一直占着
 #   10GB 配额。这里只留当前这一代。
 #
 #   ⚠ 必须等「当前 key 真的已经在缓存里」再删，否则会把唯一一份删掉 ——
@@ -398,16 +443,42 @@ cmd_rollover() {
               --json id,key --jq '.[] | [.id,.key] | @tsv' 2>/dev/null || true)"
 
   echo "轮换完成：删除 $deleted 个，失败 $failed 个"
+
+  # ccache 滚动缓存：每轮编译成功都会存一份新 key（内容逐轮累计），只留创建时间最新的一份
+  local cc_prefix cc_newest cc_del=0 cc_fail=0
+  cc_prefix="ponwrt-ccache-${prefix#ponwrt-}"
+  cc_newest=$(gh cache list -R "$repo" --key "${cc_prefix}-" --limit 100 \
+                --json key,createdAt \
+                --jq 'sort_by(.createdAt) | reverse | .[0].key // ""' 2>/dev/null || true)
+  if [ -z "$cc_newest" ] || [ "$cc_newest" = "null" ]; then
+    echo "${cc_prefix}- 下暂无 ccache 缓存，跳过"
+    return 0
+  fi
+  echo "ccache：保留最新 $cc_newest，删除 ${cc_prefix}- 下的旧份"
+  while IFS=$'\t' read -r id k; do
+    [ -n "${id:-}" ] || continue
+    [ "$k" = "$cc_newest" ] && continue
+    echo "删除旧 ccache: $k (id=$id)"
+    if gh cache delete "$id" -R "$repo" 2>/dev/null; then
+      cc_del=$(( cc_del + 1 ))
+    else
+      cc_fail=$(( cc_fail + 1 ))
+      echo "::warning::删除失败 $k"
+    fi
+  done <<< "$(gh cache list -R "$repo" --key "${cc_prefix}-" --limit 100 \
+              --json id,key --jq '.[] | [.id,.key] | @tsv' 2>/dev/null || true)"
+  echo "ccache 轮换完成：保留 1 份，删除 $cc_del 个，失败 $cc_fail 个"
 }
 
 # ---------------------------------------------------------------
 # pack / unpack —— Release 备份通道
 #   actions/cache 7 天不访问就回收，Release 资产不会，所以另存一份兜底。
-# ★ 只打「缓存路径那三个目录」，与 actions/cache 的 path 逐字一致，才能
+# ★ 只打 staging_dir 大件，与 actions/cache 的构建缓存 path 逐字一致，才能
 #   「哪边先命中都算数」；用相对路径打包，不会把 /workdir 腌进 tar 里。
+# ⚠ .ccache 不进 Release 备份：它逐轮累计（可达 1~2 GB），由 actions/cache
+#   的滚动缓存单独维护，避免把 2 GiB 的备份额度吃光。
 # ---------------------------------------------------------------
 cache_paths() {   # 打印要打包的顶层条目（不存在的跳过）
-  [ -e .ccache ] && echo ".ccache"
   ls -d staging_dir/host staging_dir/hostpkg staging_dir/toolchain* 2>/dev/null
   return 0
 }
@@ -479,7 +550,9 @@ cmd_status() {
     echo "=== .ccache ==="
     if [ -d .ccache ]; then
       printf '%-52s %s\n' ".ccache" "$(du -sh .ccache 2>/dev/null | cut -f1)"
-      [ -x staging_dir/host/bin/ccache ] && staging_dir/host/bin/ccache -s 2>/dev/null | head -12
+      local cc_bin=""
+      [ -x staging_dir/host/bin/ccache ] && cc_bin="staging_dir/host/bin/ccache" || cc_bin=$(command -v ccache 2>/dev/null || true)
+      [ -n "$cc_bin" ] && CCACHE_DIR="$PWD/.ccache" "$cc_bin" -s 2>/dev/null | head -12
     else
       echo "（未启用 ccache）"
     fi
@@ -509,6 +582,7 @@ cmd_status() {
     echo ""
     echo "=== 提交 ==="
     git rev-parse HEAD 2>/dev/null || echo "（非 git 仓库）"
+    echo "工具链指纹: $(toolchain_fingerprint 2>/dev/null || echo unknown)"
   } | tee "$dir/pwrt-cache.txt"
 }
 

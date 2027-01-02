@@ -2,12 +2,14 @@ name: Warm Build Cache
 
 # =========================================================
 # 预热「整体构建缓存」—— 与 build-ponwrt.yml 共用 scripts/pwrt-cache.sh 的
-# key 算法，所以「预热出来的」和「主流程要的」永远是同一条线下的相邻代，
-# 主流程靠 restore-keys 前缀回退必定能取到。
+# key 算法（前缀 + 工具链指纹），所以「预热出来的」和「主流程要的」
+# 永远是同一条线下的相邻代，主流程靠 restore-keys 回退必定能取到。
 #
-#   一份缓存 = staging_dir/host* + staging_dir/tool* + .ccache
+#   一份构建缓存 = staging_dir/host* + staging_dir/tool*
 #   两条通道同一份内容：actions/cache（快、7 天回收）+ Release（慢、永久），
 #   预热时两条都写，保证任一时刻两边都有东西可取。
+#   .ccache 由主流程的滚动缓存单独维护（预热只编 tools/toolchain，
+#   不编 target 包，不碰 ccache）。
 #
 #   用途：① 冷启动 —— 主流程第一次不必现编工具链
 #         ② 保活 —— 定时跑一次即刷新 lastAccessedAt，避开 7 天回收
@@ -38,7 +40,7 @@ on:
         required: true
         default: 'master'
       force:
-        description: '忽略已有缓存，强制重编（会覆盖同一提交号那代）'
+        description: '忽略已有缓存，强制重编（会覆盖同一工具链指纹那代）'
         required: false
         default: 'false'
         type: choice
@@ -89,6 +91,7 @@ env:
   DIY_P1_SH: diy-part1.sh
   FORCE_REBUILD: ${{ github.event.inputs.force == 'true' && 'true' || 'false' }}
   IGNORE_CACHE: ${{ github.event.inputs.force == 'true' && 'true' || 'false' }}
+  # 预热只编 tools/toolchain，不编 target 包；ccache 由主流程滚动缓存维护，这里不启用
   USE_CCACHE: false
   # 与主流程一致：ccache 上限，别让它把 10GB 配额吃光
   CCACHE_MAXSIZE: 2G
@@ -223,7 +226,6 @@ jobs:
           git clone "$REPO_URL" -b "$REPO_BRANCH" --single-branch --depth=1 openwrt
           ln -sf "$CACHE_ROOT" "$GITHUB_WORKSPACE/openwrt"
           cd openwrt
-          mkdir -p .ccache
           echo "commit: $(git rev-parse --short HEAD)"
 
       # =========================================================
@@ -244,9 +246,10 @@ jobs:
         uses: actions/cache/restore@v5
         with:
           key: ${{ steps.cache-key.outputs.key }}
-          restore-keys: ${{ steps.cache-key.outputs.prefix }}-
+          restore-keys: |
+            ${{ steps.cache-key.outputs.key }}-early
+            ${{ steps.cache-key.outputs.prefix }}-
           path: |
-            ${{ env.CACHE_ROOT }}/.ccache
             ${{ env.CACHE_ROOT }}/staging_dir/host*
             ${{ env.CACHE_ROOT }}/staging_dir/tool*
 
@@ -300,7 +303,7 @@ jobs:
               || steps.release-restore.outputs.restored == 'true')
         env:
           RESTORED_FROM: ${{ steps.cache-restore.outputs.cache-matched-key || format('Release:{0}', steps.release-restore.outputs.restored_key) }}
-          CACHE_EXACT: ${{ (steps.cache-restore.outputs.cache-hit == 'true' || (steps.release-restore.outputs.restored_key != '' && steps.release-restore.outputs.restored_key == steps.cache-key.outputs.key)) && 'true' || 'false' }}
+          CACHE_EXACT: ${{ (steps.cache-restore.outputs.cache-hit == 'true' || steps.cache-restore.outputs.cache-matched-key == format('{0}-early', steps.cache-key.outputs.key) || (steps.release-restore.outputs.restored_key != '' && steps.release-restore.outputs.restored_key == steps.cache-key.outputs.key)) && 'true' || 'false' }}
         run: |
           cd "$CACHE_ROOT"
           echo "actions/cache 恢复自: ${RESTORED_FROM:-（无）}"
@@ -465,7 +468,6 @@ jobs:
         with:
           key: ${{ steps.cache-key.outputs.key }}
           path: |
-            ${{ env.CACHE_ROOT }}/.ccache
             ${{ env.CACHE_ROOT }}/staging_dir/host*
             ${{ env.CACHE_ROOT }}/staging_dir/tool*
 
@@ -579,7 +581,7 @@ jobs:
         run: |
           S="$GITHUB_WORKSPACE/scripts/pwrt-cache.sh"
           dos2unix "$S" 2>/dev/null || true
-          # 只给前缀，不给 KEY：脚本会保留「创建时间最新」的那一代
+          # 只给前缀，不给 KEY：脚本会保留「创建时间最新」的那一代（ccache 滚动缓存同理由脚本一并清理）
           PREFIX=$(bash "$S" prefix | sed -n 's/^prefix=//p' | head -1)
           echo "PREFIX=$PREFIX"
           [ -n "$PREFIX" ] || { echo "::warning::算不出前缀，跳过"; exit 0; }

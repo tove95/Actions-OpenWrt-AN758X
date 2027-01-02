@@ -30,7 +30,7 @@ on:
           - all
           - runs
       prefix:
-        description: 'mode=prefix 时要删的前缀（如 ponwrt-pbs05-ponwrt-master-an7581-prebuilt）'
+        description: 'mode=prefix 时要删的前缀（如 ponwrt-pbs05-ponwrt-master-an7581-prebuilt 或 ponwrt-ccache-pbs05-ponwrt-master-an7581-prebuilt）'
         required: false
         default: ''
       workflow:
@@ -129,8 +129,8 @@ jobs:
                 echo "（release $CACHE_RELEASE 不存在）"; exit 0
               fi
 
-              # 资产名形如 ponwrt-<源>-<分支>-<soc>-<sha40>.tzst，
-              # 去掉末尾提交号即为「前缀」，同前缀只留 createdAt 最新那个
+              # 资产名形如 ponwrt-<源>-<分支>-<soc>-<指纹40>.tzst，
+              # 去掉末尾工具链指纹即为「前缀」，同前缀只留 createdAt 最新那个
               LAST=""
               gh release view "$CACHE_RELEASE" -R "$GITHUB_REPOSITORY" \
                 --json assets -q '.assets[] | "\(.createdAt) \(.name)"' |
@@ -245,8 +245,8 @@ jobs:
                 --json id,key,createdAt > all.json
 
               # 「代」的划分见 scripts/cache-roll.jq 头部注释：
-              # 工具链缓存去掉末尾 40 位提交号、dl 缓存去掉末尾 6 位周号，
-              # 每组只保留 createdAt 最新的那个，其余全部删除。
+              # 构建缓存去掉末尾 40 位工具链指纹、dl 缓存去掉末尾 6 位周号、
+              # ccache 滚动缓存去掉尾部 -<run_id>-<attempt>，每组只保留最新一份。
               # ⚠ jq 程序放在 scripts/cache-roll.jq：写在这个 run 块里做不了 ——
               # heredoc 的结束标记必须顶格，而 YAML 的 block scalar 要求
               # 所有行都带缩进，两者直接冲突（解析直接报 could not find ':'）。

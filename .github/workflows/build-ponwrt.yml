@@ -12,7 +12,8 @@ env:
   UPLOAD_FIRMWARE: true
   UPLOAD_RELEASE: ${{ github.event.inputs.upload_release || 'true' }}
   USE_DL_CACHE: true
-  USE_CCACHE: false
+  # ccache 目标侧对象缓存：随滚动缓存逐轮累计（上限 CCACHE_MAXSIZE），命中工具链缓存时照常存回
+  USE_CCACHE: true
   CCACHE_MAXSIZE: 2G
   PREBUILT_HOST: ${{ github.event.inputs.prebuilt_host == 'false' && 'false' || 'true' }}
   HOST_MODE: ${{ github.event.inputs.prebuilt_host == 'false' && 'source' || 'prebuilt' }}
@@ -23,6 +24,7 @@ env:
   TZ: Asia/Shanghai
   FORCE_JAVASCRIPT_ACTIONS_TO_NODE24: true
   REPO_BRANCH: ${{ github.event.inputs.branch || 'master' }}
+  # 须与 scripts/pwrt-cache.sh 的前缀口径一致
   SOC: ${{ github.event.inputs.soc || 'an7581' }}
   PROFILE: ${{ github.event.inputs.profile || 'fiberhome_hg5585f-ct' }}
   BUILD_SCOPE: ${{ github.event.inputs.scope || 'firmware' }}
@@ -310,8 +312,8 @@ jobs:
           # 先建空目录：actions/cache 遇到不存在的 path 会跳过该条目
           mkdir -p .ccache
 
-      # 缓存 key = ponwrt-<源站>-<分支>-<SoC>-<上游提交号>
-      # 机型不进前缀，同一 SoC 共用一份 host/toolchain 缓存。
+      # 缓存 key = 前缀 + 工具链指纹（tools/ toolchain/ include/ scripts/ rules.mk Makefile feeds.conf.default）；
+      # 上游只改 target/、package/ 时 key 不变，工具链缓存照常精确命中；机型不进前缀，同 SoC 所有机型共用一份
       - name: Compute cache key
         id: cache-key
         run: |
@@ -324,19 +326,31 @@ jobs:
           # dl key 统一 slug：SOURCE 带 `/`，写法不一致会让按前缀批量清理漏掉
           echo "SOURCE_SLUG=$(printf '%s' "${SOURCE:-unknown}" | tr -c 'A-Za-z0-9._-' '-')" >> "$GITHUB_ENV"
 
-      # 恢复构建缓存：restore-keys 用前缀+"-"回退，提交号变了也能命中上一代。
-      # ⚠ 只缓存 host*/tool*，不缓存 target-*（固件包产物每轮都要重来）。
+      # 恢复构建缓存：先试同指纹的 -early，再按前缀回退（工具链指纹变了才回退到旧代）；只缓存 host*/tool*，不缓存 target-*
       - name: Restore build cache
         id: cache-restore
         if: env.IGNORE_CACHE != 'true'
         uses: actions/cache/restore@v5
         with:
           key: ${{ steps.cache-key.outputs.key }}
-          restore-keys: ${{ steps.cache-key.outputs.prefix }}-
+          restore-keys: |
+            ${{ steps.cache-key.outputs.key }}-early
+            ${{ steps.cache-key.outputs.prefix }}-
           path: |
-            ${{ env.CACHE_ROOT }}/.ccache
             ${{ env.CACHE_ROOT }}/staging_dir/host*
             ${{ env.CACHE_ROOT }}/staging_dir/tool*
+
+      # ccache 滚动缓存：每轮编译成功存新 key，按前缀取最新一份；与构建缓存分开，精确命中工具链缓存时也能继续累计
+      - name: Restore ccache (rolling)
+        id: ccache-restore
+        if: env.USE_CCACHE == 'true' && env.IGNORE_CACHE != 'true'
+        uses: actions/cache/restore@v5
+        continue-on-error: true
+        with:
+          path: ${{ env.CACHE_ROOT }}/.ccache
+          key: ${{ steps.cache-key.outputs.ccache_key }}
+          restore-keys: |
+            ${{ steps.cache-key.outputs.ccache_prefix }}-
 
       # Release 备份通道：actions/cache 7 天无访问即回收，仓库停摆就靠它兜底
       - name: Restore cache from Release backup
@@ -381,7 +395,7 @@ jobs:
           if bash "$GITHUB_WORKSPACE/scripts/pwrt-cache.sh" unpack "$CACHE_ROOT" "./$ASSET"; then
             rm -f "./$ASSET"
             echo "restored=true" >> "$GITHUB_OUTPUT"
-            # 资产名去掉 .tzst 等于本次 key，才算「这份缓存就是当前提交编的」
+            # 资产名去掉 .tzst 等于本次 key，才算「这份缓存就是当前工具链指纹编的」
             echo "restored_key=${ASSET%.tzst}" >> "$GITHUB_OUTPUT"
             echo "✅ 已从 Release 备份恢复: $ASSET"
           else
@@ -399,8 +413,8 @@ jobs:
               || steps.release-restore.outputs.restored == 'true')
         env:
           RESTORED_FROM: ${{ steps.cache-restore.outputs.cache-matched-key || format('Release:{0}', steps.release-restore.outputs.restored_key) }}
-          # 精确命中 = 缓存就是这个提交编的；前缀回退 / 旧代都不算，必须重编
-          CACHE_EXACT: ${{ (steps.cache-restore.outputs.cache-hit == 'true' || (steps.release-restore.outputs.restored_key != '' && steps.release-restore.outputs.restored_key == steps.cache-key.outputs.key)) && 'true' || 'false' }}
+          # 精确命中 = 当前工具链指纹的缓存（正式 key 或同指纹的 -early，戳都可用）；回退到旧指纹 / Release 旧代则删戳重编
+          CACHE_EXACT: ${{ (steps.cache-restore.outputs.cache-hit == 'true' || steps.cache-restore.outputs.cache-matched-key == format('{0}-early', steps.cache-key.outputs.key) || (steps.release-restore.outputs.restored_key != '' && steps.release-restore.outputs.restored_key == steps.cache-key.outputs.key)) && 'true' || 'false' }}
         run: |
           cd "$CACHE_ROOT"
           echo "来源: $RESTORED_FROM"
@@ -1038,7 +1052,6 @@ jobs:
         with:
           key: ${{ steps.cache-key.outputs.key }}-early
           path: |
-            ${{ env.CACHE_ROOT }}/.ccache
             ${{ env.CACHE_ROOT }}/staging_dir/host*
             ${{ env.CACHE_ROOT }}/staging_dir/tool*
 
@@ -1049,16 +1062,19 @@ jobs:
           REL='${{ steps.release-restore.outputs.restored }}'
           RELKEY='${{ steps.release-restore.outputs.restored_key }}'
           KEY='${{ steps.cache-key.outputs.key }}'
+          CCREST='${{ steps.ccache-restore.outputs.cache-matched-key }}'
           if [ "${IGNORE_CACHE}" = "true" ]; then
             DECISION="ignore_cache=true，按要求跳过恢复、强制重编"
           elif [ -n "$MATCHED" ] && [ "$HIT" = "true" ]; then
-            DECISION="actions/cache 精确命中，工具链一步没编"
+            DECISION="actions/cache 精确命中当前工具链指纹，工具链一步没编"
+          elif [ -n "$MATCHED" ] && [ "$MATCHED" = "${KEY}-early" ]; then
+            DECISION="actions/cache 命中当前工具链指纹的 -early（上次只存了工具链），工具链一步没编；本次补齐正式代"
           elif [ -n "$MATCHED" ]; then
-            DECISION="actions/cache 前缀回退命中上一代，工具链没编；本次存新一代"
+            DECISION="actions/cache 前缀回退到旧工具链指纹，本轮会重编工具链；本次存新一代"
           elif [ "$REL" = "true" ] && [ "$RELKEY" = "$KEY" ]; then
-            DECISION="从 Release 备份恢复，且就是当前提交那一份 —— tools/toolchain 一步没编；但 host go/rust 与 build_dir 戳本轮仍会产出，结束时会存回去"
+            DECISION="从 Release 备份恢复当前工具链指纹那一份 —— tools/toolchain 一步没编；但 host go/rust 与 build_dir 戳本轮仍会产出，结束时会存回去"
           elif [ "$REL" = "true" ]; then
-            DECISION="从 Release 备份恢复的是旧代，工具链需补编；本次回填快通道"
+            DECISION="从 Release 备份恢复的是旧工具链指纹，工具链需补编；本次回填快通道"
           else
             DECISION="两条通道都没有，冷编译（本次会同时存两处）"
           fi
@@ -1068,18 +1084,20 @@ jobs:
             echo ""
             echo "- 决定：${DECISION}"
             echo "- key：\`${{ steps.cache-key.outputs.key }}\`"
+            if [ -n "$CCREST" ]; then echo "- ccache 滚动缓存：恢复自 \`${CCREST}\`"; else echo "- ccache 滚动缓存：无（本轮从空开始，编译成功后存新一份）"; fi
             if [ -n "$MATCHED" ]; then echo "- actions/cache 恢复自：\`${MATCHED}\`"; fi
             if [ "$REL" = "true" ]; then echo "- Release 备份：已恢复（\`${RELKEY}\`）"; fi
             echo "- 编译工具链：$([ "${{ steps.toolchain.outcome }}" = "skipped" ] && echo '否（缓存已给出）' || echo '是')"
           } >> "$GITHUB_STEP_SUMMARY"
 
           echo "key      : ${{ steps.cache-key.outputs.key }}"
+          echo "ccache   : ${CCREST:-none}"
           echo "命中     : ${HIT:-false} / matched=${MATCHED:-none} / release=${REL:-false}"
           echo "编译工具链: ${{ steps.toolchain.outcome }}"
 
-      # ccache 补装（USE_CCACHE=true）。缓存命中时 tools/install 被跳过，
-      # 若那份缓存没开过 ccache，rules.mk 的 TARGET_CC 会 Error 127。
-      - name: Setup ccache (opt-in)
+      # ccache 启用（USE_CCACHE=true）：优先用系统 ccache（Free disk 步骤 apt 已装），staging 里没有也不用现编；
+      # 命中缓存时 tools/install 被跳过，PATH 里没有 ccache 才会 Error 127
+      - name: Setup ccache
         if: env.USE_CCACHE == 'true'
         run: |
           cd "$BUILD_ROOT/openwrt"
@@ -1087,23 +1105,35 @@ jobs:
           # 不跑 defconfig：rules.mk 直接读 .config 的 CONFIG_CCACHE
           sed -i '/^CONFIG_CCACHE=/d; /^# CONFIG_CCACHE is not set/d' .config
           echo 'CONFIG_CCACHE=y' >> .config
+          mkdir -p "$CACHE_ROOT/.ccache"
 
-          # 2) 缺二进制就补装（ccache 依赖 xxhash → cmake，首次会多花几分钟）
-          if [ ! -x staging_dir/host/bin/ccache ]; then
+          # 1) 找 ccache：staging 里有就用；否则系统自带；都没有才现编 tools/ccache（依赖 xxhash → cmake，几分钟）
+          CCACHE_BIN=""
+          if [ -x staging_dir/host/bin/ccache ]; then
+            CCACHE_BIN="staging_dir/host/bin/ccache"
+          elif command -v ccache >/dev/null 2>&1; then
+            CCACHE_BIN="$(command -v ccache)"
+            echo "使用系统 ccache: $CCACHE_BIN"
+          else
             echo "ccache 缺失，补装 tools/ccache ..."
             if ! make tools/ccache/install -j"$(nproc)"; then
               echo "::warning::tools/ccache 安装失败，自动关闭 ccache 继续编译"
               sed -i 's/^CONFIG_CCACHE=y/# CONFIG_CCACHE is not set/' .config
+            elif [ -x staging_dir/host/bin/ccache ]; then
+              CCACHE_BIN="staging_dir/host/bin/ccache"
             fi
           fi
 
-          # 3) 最终确认：仍然不可用就彻底关掉，避免 Error 127
+          # 2) 最终确认：不可用就彻底关掉，避免 Error 127
           if ! grep -q '^CONFIG_CCACHE=y' .config; then
             echo "ccache: 已关闭"
-          elif [ -x staging_dir/host/bin/ccache ]; then
-            echo "ccache: 已启用 ($(staging_dir/host/bin/ccache --version | head -1))"
+          elif [ -n "$CCACHE_BIN" ] && [ -x "$CCACHE_BIN" ]; then
+            echo "ccache: 已启用（$CCACHE_BIN，$("$CCACHE_BIN" --version | head -1)）"
+            # 上限写进 $CCACHE_DIR/ccache.conf（rules.mk 固定 CCACHE_DIR=$TOPDIR/.ccache），随滚动缓存一起保存
+            CCACHE_DIR="$CACHE_ROOT/.ccache" "$CCACHE_BIN" -M "$CCACHE_MAXSIZE" >/dev/null 2>&1 \
+              && echo "ccache: 上限 $CCACHE_MAXSIZE" || true
           else
-            echo "::warning::ccache 二进制仍缺失，强制关闭"
+            echo "::warning::ccache 可执行文件缺失，强制关闭"
             sed -i 's/^CONFIG_CCACHE=y/# CONFIG_CCACHE is not set/' .config
           fi
 
@@ -1483,8 +1513,7 @@ jobs:
           if-no-files-found: warn
           retention-days: 14
 
-      # 存新一代缓存。success() + cache-hit != true + 编译成功，三条都要。
-      # 不看 Release 是否已有同 key：Release 可覆盖，缓存不能，内容可能刚补全。
+      # 存新代：success() + 未精确命中 + 编译成功；不查 Release 是否已有同 key（缓存不可覆盖）
       - name: Save build cache
         if: >-
           success()
@@ -1495,9 +1524,20 @@ jobs:
         with:
           key: ${{ steps.cache-key.outputs.key }}
           path: |
-            ${{ env.CACHE_ROOT }}/.ccache
             ${{ env.CACHE_ROOT }}/staging_dir/host*
             ${{ env.CACHE_ROOT }}/staging_dir/tool*
+
+      # ccache 滚动缓存：每轮编译成功都存新一份（不看 cache-hit，命中工具链缓存也照存）；旧代由 rollover 清理
+      - name: Save ccache (rolling)
+        if: >-
+          success()
+          && env.USE_CCACHE == 'true'
+          && steps.compile.outcome == 'success'
+        uses: actions/cache/save@v5
+        continue-on-error: true
+        with:
+          key: ${{ steps.cache-key.outputs.ccache_key }}
+          path: ${{ env.CACHE_ROOT }}/.ccache
 
       # 同一份内容换个介质存到 Release（缓存 7 天回收，Release 永久）。先传后删
       - name: Save cache to Release backup
@@ -1515,7 +1555,7 @@ jobs:
           PREFIX="${{ steps.cache-key.outputs.prefix }}"
           TARBALL="${KEY}.tzst"
 
-          # .ccache 没启用时会是空目录，tar 里只有 staging_dir 两个大件
+          # 只打 staging_dir 大件（.ccache 走滚动缓存，不进 Release 备份）
           which zstd >/dev/null 2>&1 || sudo -E apt-get -yqq install zstd >/dev/null 2>&1 || true
 
           if ! bash "$GITHUB_WORKSPACE/scripts/pwrt-cache.sh" pack "$CACHE_ROOT" "$CACHE_ROOT/$TARBALL"; then
@@ -1532,7 +1572,7 @@ jobs:
           if ! gh release view "$CACHE_RELEASE" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
             gh release create "$CACHE_RELEASE" --repo "$GITHUB_REPOSITORY" \
               --title "Build Cache Backup" \
-              --notes "整体构建缓存（staging_dir/host* + tool* + .ccache）的长期备份，由 build-ponwrt / warm-cache 自动维护，请勿手动删除。" \
+              --notes "PonWrt 构建缓存（staging_dir/host* + tool*）的长期备份，由 build-ponwrt / Build-PonWrt-all / warm-cache 自动维护，请勿手动删除。" \
               --latest=false || true
           fi
 
